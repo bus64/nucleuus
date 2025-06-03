@@ -47,11 +47,14 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using WindowScrape.Constants;
+using Newtonsoft.Json; // Added for JSON deserialization
+using Nucleus.Gaming.Coop; // Added for ArkGameUserSettings
 
 namespace Nucleus.Gaming
 {
     public class GenericGameHandler : IGameHandler, ILogNode
     {
+        private ArkGameUserSettings arkCustomSettings; // Added for ARK custom settings
         public List<WPFDiv> splitForms = new List<WPFDiv>();
         public List<ShortcutsReminder> shortcutsReminders = new List<ShortcutsReminder>();
 
@@ -159,6 +162,43 @@ namespace Nucleus.Gaming
             {
                 // you fucked up
                 return false;
+            }
+
+            // Load ARK custom settings if applicable
+            this.arkCustomSettings = null; // Reset for each game launch.
+            if (gen.GUID == "ARKSurvivalEvolved") // Use the correct GUID for ARK
+            {
+                string appDataPath = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                string nucleusCoopDataPath = Path.Combine(appDataPath, "Nucleus Coop");
+                string settingsFilePath = Path.Combine(nucleusCoopDataPath, gen.GUID + "_arksettings.json");
+
+                if (File.Exists(settingsFilePath))
+                {
+                    try
+                    {
+                        string jsonText = File.ReadAllText(settingsFilePath); // Renamed variable to avoid conflict
+                        this.arkCustomSettings = JsonConvert.DeserializeObject<ArkGameUserSettings>(jsonText);
+                        if (this.arkCustomSettings != null)
+                        {
+                            Log("Successfully loaded custom ARK settings.");
+                        }
+                        else
+                        {
+                            Log("ARK custom settings file found, but failed to deserialize. Using defaults.");
+                            this.arkCustomSettings = new ArkGameUserSettings(); // Fallback
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"Error loading custom ARK settings: {ex.Message}. Using defaults.");
+                        this.arkCustomSettings = new ArkGameUserSettings(); // Fallback
+                    }
+                }
+                else
+                {
+                    Log("No custom ARK settings file found. Using defaults.");
+                    this.arkCustomSettings = new ArkGameUserSettings(); // Still create instance for default values
+                }
             }
 
             RawInputProcessor.CurrentGameInfo = gen;
@@ -410,22 +450,52 @@ namespace Nucleus.Gaming
             }
 
             string tempDir = GameManager.Instance.GempTempFolder(gen);
-            string exeFolder = Path.GetDirectoryName(userGame.ExePath).ToLower();
-            string rootFolder = exeFolder;
-            string workingFolder = exeFolder;
+            string exeFolder = Path.GetDirectoryName(userGame.ExePath).ToLower(); // Default exe folder
+            string rootFolder = exeFolder; // Default root folder
+            string workingFolder = exeFolder; // Default working folder
+            string origRootFolderForArk = null; // Will store original game root if ARK custom path is used
 
+            // Apply ARK custom settings for paths if available
+            if (this.arkCustomSettings != null && !string.IsNullOrEmpty(this.arkCustomSettings.CustomGameInstallDirectory) && Directory.Exists(this.arkCustomSettings.CustomGameInstallDirectory))
+            {
+                Log($"ARK CUSTOM SETTINGS: Using custom game install directory: {this.arkCustomSettings.CustomGameInstallDirectory}");
+                origRootFolderForArk = rootFolder; // Save the original root before overriding
+                rootFolder = this.arkCustomSettings.CustomGameInstallDirectory.ToLower();
+                exeFolder = Path.Combine(rootFolder, gen.BinariesFolder ?? "").TrimEnd(Path.DirectorySeparatorChar); // Assuming exe is in Binaries or root of custom path
+                workingFolder = rootFolder; // Default working folder to custom root, can be overridden by Game.WorkingFolder later
+            }
+
+            // Original logic for BinariesFolder and WorkingFolder, now relative to potentially custom rootFolder
             if (!string.IsNullOrEmpty(gen.BinariesFolder) && !gen.BinariesFolderPathFix)
             {
-                rootFolder = StringUtil.ReplaceCaseInsensitive(exeFolder, gen.BinariesFolder.ToLower(), "");
+                // If arkCustomSettings set rootFolder, exeFolder would have been rootFolder + Binaries.
+                // If not, exeFolder is original exeFolder. rootFolder needs to be parent of actual binaries.
+                if (this.arkCustomSettings == null || string.IsNullOrEmpty(this.arkCustomSettings.CustomGameInstallDirectory)) // Only adjust root if not already set by ARK custom path
+                {
+                    rootFolder = StringUtil.ReplaceCaseInsensitive(exeFolder, gen.BinariesFolder.ToLower(), "");
+                }
+                // exeFolder itself should remain as Path.GetDirectoryName(userGame.ExePath).ToLower() or the custom equivalent here.
             }
             else if (!string.IsNullOrEmpty(gen.BinariesFolder) && gen.BinariesFolderPathFix)
             {
-                rootFolder = StringUtil.GetRootFromBinariesFolder(exeFolder, gen.BinariesFolder);
+                 if (this.arkCustomSettings == null || string.IsNullOrEmpty(this.arkCustomSettings.CustomGameInstallDirectory))
+                {
+                    rootFolder = StringUtil.GetRootFromBinariesFolder(exeFolder, gen.BinariesFolder);
+                }
             }
+
+            // Ensure exeFolder is correctly set if BinariesFolder is present and custom ARK path is used.
+            if (this.arkCustomSettings != null && !string.IsNullOrEmpty(this.arkCustomSettings.CustomGameInstallDirectory) && !string.IsNullOrEmpty(gen.BinariesFolder))
+            {
+                exeFolder = Path.Combine(rootFolder, gen.BinariesFolder).ToLower();
+            }
+
 
             if (!string.IsNullOrEmpty(gen.WorkingFolder))
             {
-                workingFolder = Path.Combine(exeFolder, gen.WorkingFolder.ToLower());
+                // If custom ARK path, workingFolder should be relative to that. Otherwise, relative to original exeFolder.
+                string baseForWorkingFolder = (this.arkCustomSettings != null && !string.IsNullOrEmpty(this.arkCustomSettings.CustomGameInstallDirectory)) ? rootFolder : exeFolder;
+                workingFolder = Path.Combine(baseForWorkingFolder, gen.WorkingFolder.ToLower());
             }
 
             gen.LockInputToggleKey = App_Hotkeys.LockKeyValue;
@@ -740,7 +810,7 @@ namespace Nucleus.Gaming
 
                 string linkFolder;
                 string linkBinFolder;
-                string origRootFolder = "";
+                // string origRootFolder = ""; // This was here, but rootFolder is already defined and potentially customized for ARK
 
                 if (gen.SymlinkGame || gen.HardcopyGame || gen.HardlinkGame)
                 {
@@ -787,10 +857,10 @@ namespace Nucleus.Gaming
                         }
                     }
 
-                    origRootFolder = rootFolder;
-                    instanceExeFolder = linkBinFolder;
+                    // origRootFolder = rootFolder; // rootFolder is already the source (original or custom)
+                    instanceExeFolder = linkBinFolder; // After symlinking, the exe is in the symlinked binaries folder
 
-                    Log("Trying to unlock original game files.");
+                    Log("Trying to unlock original game files from: " + rootFolder); // rootFolder is now the source
                     if (!StartGameUtil.UnlockGameFiles(rootFolder))
                     {
                         End(false);
@@ -1159,17 +1229,134 @@ namespace Nucleus.Gaming
                     {
                         Log("File operations complete");
                     }
+
+                    // ARK Mod Symlinking after main symlink operation
+                    // Strategy: Symlink each individual mod folder from CustomModDirectory into the instance's Mods folder.
+                    if (this.arkCustomSettings != null && !string.IsNullOrEmpty(this.arkCustomSettings.CustomModDirectory) && Directory.Exists(this.arkCustomSettings.CustomModDirectory))
+                    {
+                        Log($"ARK CUSTOM SETTINGS: Processing custom mod directory for individual mod symlinks: {this.arkCustomSettings.CustomModDirectory}");
+                        string instanceModsRootPath = Path.Combine(linkFolder, "ShooterGame", "Content", "Mods");
+
+                        try
+                        {
+                            if (!Directory.Exists(instanceModsRootPath))
+                            {
+                                Directory.CreateDirectory(instanceModsRootPath);
+                                Log($"ARK CUSTOM SETTINGS: Created instance mods directory: {instanceModsRootPath}");
+                            }
+
+                            string[] modSubDirs = Directory.GetDirectories(this.arkCustomSettings.CustomModDirectory);
+                            if (modSubDirs.Length == 0)
+                            {
+                                Log($"ARK CUSTOM SETTINGS: No mod subdirectories found in '{this.arkCustomSettings.CustomModDirectory}'. If you have mods, ensure this path is correct (it should be the folder containing individual mod ID folders, e.g., .../workshop/content/346110).");
+                            }
+
+                            foreach (string sourceModDir in modSubDirs)
+                            {
+                                string modIdName = Path.GetFileName(sourceModDir);
+                                string destinationModPathInInstance = Path.Combine(instanceModsRootPath, modIdName);
+
+                                Log($"ARK CUSTOM SETTINGS: Attempting to symlink individual mod '{sourceModDir}' to '{destinationModPathInInstance}'.");
+
+                                if (Directory.Exists(destinationModPathInInstance)) Directory.Delete(destinationModPathInInstance, true);
+                                else if (File.Exists(destinationModPathInInstance)) File.Delete(destinationModPathInInstance);
+
+                                if (Platform.Windows.Interop.Kernel32Interop.CreateSymbolicLink(destinationModPathInInstance, sourceModDir, Platform.Windows.Interop.SymbolicLink.Directory))
+                                {
+                                    Log($"ARK CUSTOM SETTINGS: Successfully symlinked mod '{modIdName}'.");
+                                }
+                                else
+                                {
+                                    Log($"ARK CUSTOM SETTINGS: Failed to symlink mod '{modIdName}'. Error code: {Marshal.GetLastWin32Error()}");
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Log($"ARK CUSTOM SETTINGS: Error processing custom mod directory for individual symlinks: {ex.Message}");
+                        }
+                    }
+                    else if (this.arkCustomSettings != null && !string.IsNullOrEmpty(this.arkCustomSettings.CustomModDirectory)) // Directory doesn't exist case
+                    {
+                        Log($"ARK CUSTOM SETTINGS: Specified custom mod directory '{this.arkCustomSettings.CustomModDirectory}' does not exist. Skipping mod symlinking.");
+                    }
                 }
-                else
+                else // Not SymlinkGame, HardcopyGame, or HardlinkGame
                 {
-                    exePath = userGame.ExePath;
-                    origExePath = userGame.ExePath;
+                    // Determine exePath based on whether custom ARK path is used
+                    if (this.arkCustomSettings != null && !string.IsNullOrEmpty(this.arkCustomSettings.CustomGameInstallDirectory))
+                    {
+                        // Operating directly from custom path
+                        string customBinFolder = !string.IsNullOrEmpty(gen.BinariesFolder) ? Path.Combine(this.arkCustomSettings.CustomGameInstallDirectory, gen.BinariesFolder) : this.arkCustomSettings.CustomGameInstallDirectory;
+                        exePath = Path.Combine(customBinFolder, userGame.Game.ExecutableName);
+                        origExePath = exePath; // In this case, orig and current exePath are the same
+                        linkBinFolder = customBinFolder; // Effective binaries folder
+                        linkFolder = this.arkCustomSettings.CustomGameInstallDirectory; // Effective root folder
+                        instanceExeFolder = customBinFolder;
+                        // origRootFolder is already set to this.arkCustomSettings.CustomGameInstallDirectory earlier
+                    }
+                    else
+                    {
+                        // Original non-symlink logic
+                        exePath = userGame.ExePath;
+                        origExePath = userGame.ExePath;
+                        linkBinFolder = workingFolder; // workingFolder would have been derived from original exeFolder
+                        linkFolder = rootFolder; // rootFolder would be original root
+                        instanceExeFolder = linkBinFolder;
+                        // origRootFolder = rootFolder; // Already set
+                    }
 
-                    linkBinFolder = workingFolder;
-                    linkFolder = rootFolder;
+                    // ARK Mod Symlinking if not symlinking main game but custom mod path is set
+                    // Strategy: Symlink each individual mod folder from CustomModDirectory into the instance's Mods folder.
+                    if (this.arkCustomSettings != null && !string.IsNullOrEmpty(this.arkCustomSettings.CustomModDirectory) && Directory.Exists(this.arkCustomSettings.CustomModDirectory))
+                    {
+                        Log($"ARK CUSTOM SETTINGS (No Game Symlink): Processing custom mod directory for individual mod symlinks: {this.arkCustomSettings.CustomModDirectory}");
+                        string instanceModsRootPath = Path.Combine(linkFolder, "ShooterGame", "Content", "Mods"); // linkFolder is the effective game root
 
-                    instanceExeFolder = linkBinFolder;
-                    origRootFolder = rootFolder;
+                        try
+                        {
+                            if (!Directory.Exists(instanceModsRootPath))
+                            {
+                                Directory.CreateDirectory(instanceModsRootPath);
+                                Log($"ARK CUSTOM SETTINGS (No Game Symlink): Created instance mods directory: {instanceModsRootPath}");
+                            }
+
+                            string[] modSubDirs = Directory.GetDirectories(this.arkCustomSettings.CustomModDirectory);
+                            if (modSubDirs.Length == 0)
+                            {
+                                Log($"ARK CUSTOM SETTINGS (No Game Symlink): No mod subdirectories found in '{this.arkCustomSettings.CustomModDirectory}'.");
+                            }
+
+                            foreach (string sourceModDir in modSubDirs)
+                            {
+                                string modIdName = Path.GetFileName(sourceModDir);
+                                string destinationModPathInInstance = Path.Combine(instanceModsRootPath, modIdName);
+
+                                Log($"ARK CUSTOM SETTINGS (No Game Symlink): Attempting to symlink individual mod '{sourceModDir}' to '{destinationModPathInInstance}'.");
+
+                                if (Directory.Exists(destinationModPathInInstance)) Directory.Delete(destinationModPathInInstance, true);
+                                else if (File.Exists(destinationModPathInInstance)) File.Delete(destinationModPathInInstance);
+
+                                if (Platform.Windows.Interop.Kernel32Interop.CreateSymbolicLink(destinationModPathInInstance, sourceModDir, Platform.Windows.Interop.SymbolicLink.Directory))
+                                {
+                                    Log($"ARK CUSTOM SETTINGS (No Game Symlink): Successfully symlinked mod '{modIdName}'.");
+                                }
+                                else
+                                {
+                                    Log($"ARK CUSTOM SETTINGS (No Game Symlink): Failed to symlink mod '{modIdName}'. Error code: {Marshal.GetLastWin32Error()}");
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Log($"ARK CUSTOM SETTINGS (No Game Symlink): Error processing custom mod directory for individual symlinks: {ex.Message}");
+                        }
+                    }
+                    else if (this.arkCustomSettings != null && !string.IsNullOrEmpty(this.arkCustomSettings.CustomModDirectory)) // Directory doesn't exist case
+                    {
+                         Log($"ARK CUSTOM SETTINGS (No Game Symlink): Specified custom mod directory '{this.arkCustomSettings.CustomModDirectory}' does not exist. Skipping mod symlinking.");
+                    }
+
 
                     if (!gen.ForceLauncherExeIgnoreFileCheck)
                     {
